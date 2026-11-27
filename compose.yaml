@@ -1,0 +1,72 @@
+name: r9700-inference
+
+x-rocm: &rocm
+  init: true
+  devices:
+    - /dev/kfd
+    - "${R9700_RENDER_NODE:-/dev/dri/renderD129}"
+  group_add:
+    - "${RENDER_GID:-990}"
+  security_opt:
+    - seccomp=unconfined
+
+services:
+  vllm:
+    <<: *rocm
+    image: rocm/vllm:rocm10.1.0_ubuntu24.04_py3.14-pytorch_2.13.0_vllm-0.29.0
+    entrypoint: ["vllm", "serve"]
+    command:
+      - "${VLLM_MODEL:-Qwen/Qwen2.5-0.5B-Instruct}"
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8000"
+      - --dtype
+      - "${VLLM_DTYPE:-half}"
+      - --max-model-len
+      - "${VLLM_MAX_MODEL_LEN:-32768}"
+      - --gpu-memory-utilization
+      - "${VLLM_GPU_MEMORY_UTILIZATION:-0.5}"
+      - --enforce-eager
+      - --enable-auto-tool-choice
+      - --tool-call-parser
+      - hermes
+    shm_size: 2gb
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      HF_HOME: /cache
+    volumes:
+      - vllm-cache:/cache
+      - ../models:/models:ro
+
+  radiance:
+    <<: *rocm
+    image: stilldeadcode/radiance:2.2.0
+    command: ["--config", "/etc/radiance.yaml"]
+    configs:
+      - source: radiance-settings
+        target: /etc/radiance.yaml
+    ports:
+      - "127.0.0.1:8001:8000"
+    volumes:
+      - radiance-cache:/cache
+      - ../models:/models:ro
+
+volumes:
+  vllm-cache:
+  radiance-cache:
+
+configs:
+  radiance-settings:
+    content: |
+      server:
+        download-dir: /cache
+        host: 0.0.0.0
+        port: 8000
+      models:
+        local:
+          model: "${RADIANCE_MODEL:-StillDeadcode/minicpm5-2b-iq8r}"
+          tp: 1
+          max-model-len: ${RADIANCE_CONTEXT_LENGTH:-4096}
+          max-num-seqs: ${RADIANCE_MAX_NUM_SEQS:-2}
