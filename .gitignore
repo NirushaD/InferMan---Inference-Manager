@@ -1,6 +1,7 @@
 .env
 .env.*
 !.env.example
+.model-settings.json
 __pycache__/
 *.py[cod]
 .rewrite-backup-*/

@@ -85,6 +85,15 @@ applying one engine stops every other engine so the shared GPU is free.
   for Hugging Face directories, the header of `.rad` files, and the metadata
   header of `.gguf` files. Split GGUFs are listed once via their first shard.
 
+## Per-model settings memory
+
+Every **Save & apply** also records that engine's field values for the model in
+`.model-settings.json` (gitignored, kept to the 100 most recent models per
+engine). Picking a model in the dropdown fetches `/defaults` and refills the
+form with the values you last saved for it — including the context hint, which
+follows the selected model's declared maximum. A model with no history keeps
+the current values. Delete `.model-settings.json` to forget everything.
+
 ## Hermes Agent
 
 Hermes uses Radiance's local OpenAI-compatible API at `http://127.0.0.1:8001/v1`. Match Hermes's context window to `RADIANCE_CONTEXT_LENGTH` in `.env` (default 32,000; the manager validates it against the model's declared maximum).

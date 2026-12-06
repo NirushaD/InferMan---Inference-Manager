@@ -29,6 +29,7 @@ from urllib.request import urlopen
 ROOT = Path(__file__).resolve().parent
 ENV_FILE = ROOT / ".env"
 BACKUP_FILE = ROOT / ".env.bak"
+MODEL_SETTINGS_FILE = ROOT / ".model-settings.json"
 ADDRESS = "127.0.0.1"
 FORM_TOKEN = secrets.token_urlsafe(32)
 
@@ -465,6 +466,58 @@ def restore_backup():
     write_env(BACKUP_FILE.read_text())
 
 
+def load_model_settings():
+    """Per-model memory: {"engine": {"model": {"VLLM_X": "value", ...}}}."""
+    try:
+        data = json.loads(MODEL_SETTINGS_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def remember_model_settings(engine, settings):
+    """Record the values just saved for this engine's current model (best effort)."""
+    spec = ENGINE_SPECS[engine]
+    model = settings.get(f"{spec.prefix}_MODEL", "")
+    if not model:
+        return
+    try:
+        data = load_model_settings()
+        bucket = data.get(engine)
+        if not isinstance(bucket, dict):
+            bucket = {}
+        bucket.pop(model, None)  # re-insert at the end so pruning keeps it
+        bucket[model] = {f"{spec.prefix}_{field.name}": settings.get(f"{spec.prefix}_{field.name}", "")
+                         for field in spec.fields if field.name != "MODEL"}
+        while len(bucket) > 100:
+            bucket.pop(next(iter(bucket)))
+        data[engine] = bucket
+        with tempfile.NamedTemporaryFile(mode="w", dir=ROOT, delete=False) as pending:
+            path = Path(pending.name)
+            try:
+                json.dump(data, pending, indent=2, sort_keys=True)
+                pending.close()
+                os.replace(path, MODEL_SETTINGS_FILE)
+            finally:
+                path.unlink(missing_ok=True)
+    except OSError:
+        pass  # remembering is a convenience; never break a successful save
+
+
+def model_defaults(engine, model):
+    """Saved values and declared context limit for one engine+model."""
+    fields, limit = {}, None
+    if engine in ENGINES and MODEL_ID.fullmatch(model) and ".." not in model.split("/"):
+        bucket = load_model_settings().get(engine)
+        if isinstance(bucket, dict):
+            stored = bucket.get(model)
+            if isinstance(stored, dict):
+                fields = {key: value for key, value in stored.items()
+                          if isinstance(key, str) and isinstance(value, str)}
+        limit = model_context_limit(model)
+    return {"fields": fields, "limit": limit}
+
+
 def save_settings(source, settings):
     lines = []
     remaining = settings.copy()
@@ -495,9 +548,35 @@ function modelToggle(select) {
   box.style.display = custom ? "" : "none";
   box.required = custom;
 }
+function modelDefaults(select) {
+  if (select.value === "__custom__") return;
+  var form = select.form;
+  var query = "?engine=" + encodeURIComponent(select.dataset.engine) +
+              "&model=" + encodeURIComponent(select.value);
+  fetch("/defaults" + query, {headers: {"Accept": "application/json"}})
+    .then(function (response) { return response.ok ? response.json() : null; })
+    .then(function (data) {
+      if (!data) return;
+      var fields = data.fields || {};
+      Object.keys(fields).forEach(function (key) {
+        var input = form.querySelector('[name="' + key + '"]');
+        if (input) input.value = fields[key];
+      });
+      var context = form.querySelector('[name="' + select.dataset.context + '"]');
+      var hint = context && context.closest("label") ? context.closest("label").querySelector("small") : null;
+      if (hint) {
+        hint.textContent = data.limit
+          ? "Saved model maximum: " + Number(data.limit).toLocaleString("en-US") + " tokens"
+          : "Context limit is checked when model metadata is available.";
+      }
+    })
+    .catch(function () {});
+}
 document.addEventListener("change", function (event) {
   var target = event.target;
-  if (target && target.matches && target.matches("select[data-model]")) modelToggle(target);
+  if (!target || !target.matches || !target.matches("select[data-model]")) return;
+  modelToggle(target);
+  modelDefaults(target);
 });
 document.addEventListener("submit", function (event) {
   var form = event.target;
@@ -513,7 +592,7 @@ document.addEventListener("submit", function (event) {
 """
 
 
-def render_field(env_key, field_spec, raw, hint="", options=()):
+def render_field(env_key, field_spec, raw, hint="", options=(), extra=""):
     raw = raw if raw is not None else ""
     if field_spec.kind == "select":
         options_html = "".join(
@@ -530,7 +609,7 @@ def render_field(env_key, field_spec, raw, hint="", options=()):
                 for value, label in options)
             if raw and raw not in [value for value, _ in options]:
                 rows = f'<option selected value="{escape(raw)}">{escape(raw)} (current)</option>' + rows
-            control = (f'<select name="{env_key}" data-model>{rows}'
+            control = (f'<select name="{env_key}" data-model{extra}>{rows}'
                        '<option value="__custom__">Custom Hugging Face ID…</option></select>'
                        f'<input type="text" id="{escape(env_key)}_custom" style="display:none" '
                        f'placeholder="org/model or /models/..." maxlength="{field_spec.maxlength or 256}">')
@@ -581,7 +660,8 @@ def engine_form(engine, settings, hidden):
         env_key = f"{spec.prefix}_{field_spec.name}"
         if field_spec.kind == "model":
             inputs.append(render_field(env_key, field_spec, settings.get(env_key, field_spec.default),
-                                       model_hint, options=model_options))
+                                       model_hint, options=model_options,
+                                       extra=f' data-engine="{engine}" data-context="{context_key}"'))
             continue
         hint = limit_hint if env_key == context_key else ""
         inputs.append(render_field(env_key, field_spec, settings.get(env_key, field_spec.default), hint))
@@ -664,12 +744,19 @@ class SettingsHandler(BaseHTTPRequestHandler):
         if self.headers.get("Host") != self.server.authority:
             self.send_error(HTTPStatus.FORBIDDEN)
             return False
-        if self.path != "/":
-            self.send_error(HTTPStatus.NOT_FOUND)
         return True
 
     def page(self, source, message="", status=HTTPStatus.OK):
         self.html(render(source, message, status >= 400), status)
+
+    def json_response(self, payload):
+        body = json.dumps(payload).encode()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
 
     def html(self, content, status=HTTPStatus.OK):
         body = content.encode()
@@ -678,14 +765,21 @@ class SettingsHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Security-Policy",
-                         "default-src 'none'; style-src 'unsafe-inline'; "
+                         "default-src 'none'; style-src 'unsafe-inline'; connect-src 'self'; "
                          f"script-src 'nonce-{SCRIPT_NONCE}'; form-action 'self'; frame-ancestors 'none'")
         self.end_headers()
         self.wfile.write(body)
 
     def do_GET(self):
-        if self.allowed():
+        if not self.allowed():
+            return
+        if self.path == "/":
             self.page(read_env())
+        elif self.path.startswith("/defaults?"):
+            query = parse_qs(self.path.partition("?")[2], max_num_fields=4)
+            self.json_response(model_defaults(query.get("engine", [""])[0], query.get("model", [""])[0]))
+        else:
+            self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_POST(self):
         if not self.allowed():
@@ -745,7 +839,9 @@ class SettingsHandler(BaseHTTPRequestHandler):
                 self.page(source, "Settings changed. Review the latest values and try again.", HTTPStatus.CONFLICT)
                 return
             try:
-                save_settings(source, validate(form, engine))
+                settings = validate(form, engine)
+                save_settings(source, settings)
+                remember_model_settings(engine, settings)
             except ValueError as error:
                 self.page(source, str(error), HTTPStatus.BAD_REQUEST)
                 return
