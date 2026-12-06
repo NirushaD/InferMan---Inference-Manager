@@ -52,6 +52,11 @@ services:
   radiance:
     <<: *rocm
     image: stilldeadcode/radiance:2.6.0
+    # The 19 GiB PLE n-gram table + token embedding are pinned host memory.
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
     command: ["--config", "/etc/radiance.yaml"]
     configs:
       - source: radiance-settings
@@ -84,13 +89,17 @@ configs:
         # on the card; the 19 GiB n-gram table + token embedding pin to host RAM
         # (~21 GiB free needed) under placement auto, so no expert host pool here.
         qwen4-35b-a3b:
-          model: ${RADIANCE_MODEL:-/models/qwen4-35b-a3b-iq4r-v4.rad}
+          model: ${RADIANCE_MODEL:-/models/qwen4-35b-a3b-iq4r-v4-df2.rad}
           aliases: ["default", "chat"]
           tp: ${RADIANCE_TP:-1}
           max-num-seqs: ${RADIANCE_MAX_NUM_SEQS:-4}
-          max-model-len: ${RADIANCE_CONTEXT_LENGTH:-200000}
+          max-model-len: ${RADIANCE_CONTEXT_LENGTH:-262144}
           kv-cache-dtype: i8
-          num-speculative-tokens: 2  # MTP depth; docs say set explicitly, not auto
+          # Container bundles the DFlash2 drafter; auto runs it at depth 7.
+          num-speculative-tokens: auto
+          draft-window: adaptive
           prefix-cache-mib: 2048
-          checkpoint-slots: 0
+          # 0 disables linear-attention checkpointing: a 29K prefix re-prefills
+          # in full (3.4 s TTFT vs 0.07 s at 32; ~1.97 GiB pinned at tp 1).
+          checkpoint-slots: 32
           placement: ${RADIANCE_PLACEMENT:-auto}
