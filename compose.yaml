@@ -13,7 +13,7 @@ x-rocm: &rocm
 services:
   vllm:
     <<: *rocm
-    image: rocm/vllm:rocm10.1.0_ubuntu24.04_py3.14-pytorch_2.13.0_vllm-0.29.0
+    image: vllm-rocm-gfx1201:v0.29
     entrypoint: ["vllm", "serve"]
     command:
       - "${VLLM_MODEL:-Qwen/Qwen2.5-0.5B-Instruct}"
@@ -25,24 +25,33 @@ services:
       - "${VLLM_DTYPE:-half}"
       - --max-model-len
       - "${VLLM_MAX_MODEL_LEN:-32768}"
+      - --max-num-seqs
+      - "${VLLM_MAX_NUM_SEQS:-256}"
       - --gpu-memory-utilization
       - "${VLLM_GPU_MEMORY_UTILIZATION:-0.5}"
       - --enforce-eager
       - --enable-auto-tool-choice
       - --tool-call-parser
-      - hermes
+      - "${VLLM_TOOL_CALL_PARSER:-hermes}"
     shm_size: 2gb
     ports:
       - "127.0.0.1:8000:8000"
     environment:
       HF_HOME: /cache
+      # R9700/ROCm 10.1 driver can't reserve large contiguous VRAM blocks; expandable segments work around it (vLLM KV-cache OOM otherwise)
+      PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
     volumes:
       - vllm-cache:/cache
-      - ../models:/models:ro
+      - "/run/media/nirusha/New Volume/Models:/models:ro"
 
+  # Radiance, one card (R9700). Served model, context length, sequence limit and
+  # tensor parallelism come from the RADIANCE_* settings in .env (written by
+  # Inference Manager); defaults below match .env.example. Qwen4 support needs
+  # radiance >= 2.5.0. Model files live on the "New Volume" NTFS drive, mounted
+  # read-only at /models.
   radiance:
     <<: *rocm
-    image: stilldeadcode/radiance:2.2.0
+    image: stilldeadcode/radiance:2.6.0
     command: ["--config", "/etc/radiance.yaml"]
     configs:
       - source: radiance-settings
@@ -50,23 +59,38 @@ services:
     ports:
       - "127.0.0.1:8001:8000"
     volumes:
-      - radiance-cache:/cache
-      - ../models:/models:ro
+      - "/run/media/nirusha/New Volume/Models:/models:ro"
+    restart: unless-stopped
+    stop_grace_period: 60s
 
 volumes:
   vllm-cache:
-  radiance-cache:
 
 configs:
   radiance-settings:
     content: |
       server:
-        download-dir: /cache
         host: 0.0.0.0
         port: 8000
+      memory:
+        gpu-headroom-mib: 768
+      scheduler:
+        load-timeout: 600s
       models:
-        local:
-          model: "${RADIANCE_MODEL:-StillDeadcode/minicpm5-2b-iq8r}"
-          tp: 1
-          max-model-len: ${RADIANCE_CONTEXT_LENGTH:-4096}
-          max-num-seqs: ${RADIANCE_MAX_NUM_SEQS:-2}
+        # The fleet key is just an identifier; RADIANCE_* settings are interpolated
+        # from .env at compose time, so Inference Manager edits take effect on apply.
+        # Qwen4-35B-A3B IQ4R-V4 (davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4): the
+        # single-R9700 build benchmarked in radiance docs/QWEN4-35B.md. ~20.5 GiB
+        # on the card; the 19 GiB n-gram table + token embedding pin to host RAM
+        # (~21 GiB free needed) under placement auto, so no expert host pool here.
+        qwen4-35b-a3b:
+          model: ${RADIANCE_MODEL:-/models/qwen4-35b-a3b-iq4r-v4.rad}
+          aliases: ["default", "chat"]
+          tp: ${RADIANCE_TP:-1}
+          max-num-seqs: ${RADIANCE_MAX_NUM_SEQS:-4}
+          max-model-len: ${RADIANCE_CONTEXT_LENGTH:-200000}
+          kv-cache-dtype: i8
+          num-speculative-tokens: 2  # MTP depth; docs say set explicitly, not auto
+          prefix-cache-mib: 2048
+          checkpoint-slots: 0
+          placement: ${RADIANCE_PLACEMENT:-auto}
