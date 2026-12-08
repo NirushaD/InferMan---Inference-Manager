@@ -35,7 +35,7 @@ node=$(python3 inference-manager.py --render-node) &&
 
 Stop the service with `docker compose stop radiance`.
 
-The default settings serve Qwen4-35B-A3B (iq6r-s main + iq3r-s fast) through Radiance. Models are mounted read-only from the host model directory (`/run/media/nirusha/New Volume/Models` on this machine; the manager's context-limit checks look there too, override with `INFERENCE_MODELS_DIR`). Edit `RADIANCE_MODEL` in `.env` to select a different model, then use **Save & apply**. Use `/models/...` for a local model or a Hugging Face repository ID to download to the service's Docker volume.
+The default settings serve Qwen4-35B-A3B (iq6r-s) through Radiance. Models are mounted read-only from the host model directory (`/run/media/nirusha/New Volume/Models` on this machine; the manager's context-limit checks look there too, override with `INFERENCE_MODELS_DIR`). Edit `RADIANCE_MODEL` in `.env` to select a different model, then use **Save & apply**. Use `/models/...` for a local model or a Hugging Face repository ID to download to the service's Docker volume.
 
 ```bash
 docker compose logs -f radiance

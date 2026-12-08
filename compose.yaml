@@ -72,15 +72,4 @@ configs:
           # Run the 19 GiB n-gram table from disk instead of pinning it in host RAM
           # (frees ~19 GiB for ik-llama; ~2-3% slower per decode step, prefill unchanged).
           ngram-placement: disk
-        qwen4-35b-a3b-iq3r-s:
-          model: /quants/qwen4-35b-a3b-iq3r-s-v4-df2.rad
-          tp: 1
-          max-num-seqs: 2
-          max-model-len: 262144
-          kv-cache-dtype: i8
-          num-speculative-tokens: auto
-          draft-window: adaptive
-          prefix-cache-mib: 2048
-          checkpoint-slots: 32
-          placement: auto
-          ngram-placement: disk
+
