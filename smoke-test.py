@@ -6,9 +6,9 @@ import json
 from urllib.request import Request, urlopen
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("service", choices=["vllm", "radiance"])
+parser.add_argument("service", choices=["radiance"])
 args = parser.parse_args()
-port = {"vllm": 8000, "radiance": 8001}[args.service]
+port = {"radiance": 8001}[args.service]
 base = f"http://127.0.0.1:{port}/v1"
 
 with urlopen(f"{base}/models", timeout=10) as response:

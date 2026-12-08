@@ -30,42 +30,35 @@ device first:
 
 ```bash
 node=$(python3 inference-manager.py --render-node) &&
-  R9700_RENDER_NODE="$node" docker compose up -d vllm  # http://127.0.0.1:8000
-# Substitute radiance for vllm to use http://127.0.0.1:8001.
+  R9700_RENDER_NODE="$node" docker compose up -d radiance  # http://127.0.0.1:8001
 ```
 
-Both use the same GPU. Run one at a time to give each engine access to the card's memory. Stop either service with `docker compose stop vllm` or `docker compose stop radiance`.
+Stop the service with `docker compose stop radiance`.
 
-The default settings serve Qwen2.5-0.5B-Instruct through vLLM and the Nemotron-74B IQ8R `.rad` file through Radiance. Models are mounted read-only from the host model directory (`/run/media/nirusha/New Volume/Models` on this machine; the manager's context-limit checks look there too, override with `INFERENCE_MODELS_DIR`). Edit `VLLM_MODEL` or `RADIANCE_MODEL` in `.env` to select a different model, then use **Save & apply**. Use `/models/...` for a local model or a Hugging Face repository ID to download to the service's Docker volume.
+The default settings serve Qwen4-35B-A3B (iq6r-s main + iq3r-s fast) through Radiance. Models are mounted read-only from the host model directory (`/run/media/nirusha/New Volume/Models` on this machine; the manager's context-limit checks look there too, override with `INFERENCE_MODELS_DIR`). Edit `RADIANCE_MODEL` in `.env` to select a different model, then use **Save & apply**. Use `/models/...` for a local model or a Hugging Face repository ID to download to the service's Docker volume.
 
 ```bash
-docker compose logs -f vllm
 docker compose logs -f radiance
-python3 smoke-test.py vllm
 python3 smoke-test.py radiance
 ```
 
-If Docker requires sudo, use `sudo env R9700_RENDER_NODE="$node" docker compose up -d vllm` after resolving the render device. Set `RENDER_GID` in `.env` if the group owning `/dev/kfd` changes.
+If Docker requires sudo, use `sudo env R9700_RENDER_NODE="$node" docker compose up -d radiance` after resolving the render device. Set `RENDER_GID` in `.env` if the group owning `/dev/kfd` changes.
 
 ## Engine settings
 
 The manager exposes these settings per engine. Every value is written to `.env`
 and interpolated by `compose.yaml`, so **Save & apply** makes it take effect.
-The Model field is a dropdown of models found on the mounted volume (vLLM:
-Hugging Face directories and `.gguf` files; Radiance: `.rad` archives) and
-still accepts free-text Hugging Face IDs:
+The Model field is a dropdown of models found on the mounted volume
+(Radiance: `.rad` archives) and still accepts free-text Hugging Face IDs:
 
-| Setting | vLLM | Radiance |
-| --- | --- | --- |
-| Model | `VLLM_MODEL` | `RADIANCE_MODEL` |
-| Context length | `VLLM_MAX_MODEL_LEN` | `RADIANCE_CONTEXT_LENGTH` |
-| Max concurrent sequences | `VLLM_MAX_NUM_SEQS` | `RADIANCE_MAX_NUM_SEQS` |
-| Precision / dtype | `VLLM_DTYPE` | — |
-| GPU memory fraction | `VLLM_GPU_MEMORY_UTILIZATION` | — |
-| Tool call parser | `VLLM_TOOL_CALL_PARSER` | — |
-| Tensor parallelism | — | `RADIANCE_TP` |
-| Placement strategy | — | `RADIANCE_PLACEMENT` |
-| Host RAM pool (MiB) | — | `RADIANCE_HOST_POOL_MIB` |
+| Setting | Radiance |
+| --- | --- |
+| Model | `RADIANCE_MODEL` |
+| Context length | `RADIANCE_CONTEXT_LENGTH` |
+| Max concurrent sequences | `RADIANCE_MAX_NUM_SEQS` |
+| Tensor parallelism | `RADIANCE_TP` |
+| Placement strategy | `RADIANCE_PLACEMENT` |
+| Host RAM pool (MiB) | `RADIANCE_HOST_POOL_MIB` |
 
 Engines are defined data-driven in `ENGINE_SPECS` at the top of
 `inference-manager.py`: adding an engine means adding one `EngineSpec` there

@@ -11,39 +11,6 @@ x-rocm: &rocm
     - seccomp=unconfined
 
 services:
-  vllm:
-    <<: *rocm
-    image: vllm-rocm-gfx1201:v0.29
-    entrypoint: ["vllm", "serve"]
-    command:
-      - "${VLLM_MODEL:-Qwen/Qwen2.5-0.5B-Instruct}"
-      - --host
-      - "0.0.0.0"
-      - --port
-      - "8000"
-      - --dtype
-      - "${VLLM_DTYPE:-half}"
-      - --max-model-len
-      - "${VLLM_MAX_MODEL_LEN:-32768}"
-      - --max-num-seqs
-      - "${VLLM_MAX_NUM_SEQS:-256}"
-      - --gpu-memory-utilization
-      - "${VLLM_GPU_MEMORY_UTILIZATION:-0.5}"
-      - --enforce-eager
-      - --enable-auto-tool-choice
-      - --tool-call-parser
-      - "${VLLM_TOOL_CALL_PARSER:-hermes}"
-    shm_size: 2gb
-    ports:
-      - "127.0.0.1:8000:8000"
-    environment:
-      HF_HOME: /cache
-      # R9700/ROCm 10.1 driver can't reserve large contiguous VRAM blocks; expandable segments work around it (vLLM KV-cache OOM otherwise)
-      PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
-    volumes:
-      - vllm-cache:/cache
-      - "/run/media/nirusha/New Volume/Models:/models:ro"
-
   # Radiance, one card (R9700). Served model, context length, sequence limit and
   # tensor parallelism come from the RADIANCE_* settings in .env (written by
   # Inference Manager); defaults below match .env.example. Qwen4 support needs
@@ -62,14 +29,12 @@ services:
       - source: radiance-settings
         target: /etc/radiance.yaml
     ports:
-      - "127.0.0.1:8001:8000"
+      - "8001:8000"  # LAN-exposed; was 127.0.0.1:8001:8000
     volumes:
-      - "/run/media/nirusha/New Volume/Models:/models:ro"
+      - "/home/nirusha/nvme-models:/models:ro"
+      - "/home/nirusha/quant-test/models:/quants:ro"
     restart: unless-stopped
     stop_grace_period: 60s
-
-volumes:
-  vllm-cache:
 
 configs:
   radiance-settings:
@@ -90,7 +55,8 @@ configs:
         # (~21 GiB free needed) under placement auto, so no expert host pool here.
         qwen4-35b-a3b:
           model: ${RADIANCE_MODEL:-/models/qwen4-35b-a3b-iq4r-v4-df2.rad}
-          aliases: ["default", "chat"]
+          # No aliases: Radiance advertises every alias as its own model in
+          # /v1/models, which fills client model pickers with fake entries.
           tp: ${RADIANCE_TP:-1}
           max-num-seqs: ${RADIANCE_MAX_NUM_SEQS:-4}
           max-model-len: ${RADIANCE_CONTEXT_LENGTH:-262144}
@@ -103,3 +69,18 @@ configs:
           # in full (3.4 s TTFT vs 0.07 s at 32; ~1.97 GiB pinned at tp 1).
           checkpoint-slots: 32
           placement: ${RADIANCE_PLACEMENT:-auto}
+          # Run the 19 GiB n-gram table from disk instead of pinning it in host RAM
+          # (frees ~19 GiB for ik-llama; ~2-3% slower per decode step, prefill unchanged).
+          ngram-placement: disk
+        qwen4-35b-a3b-iq3r-s:
+          model: /quants/qwen4-35b-a3b-iq3r-s-v4-df2.rad
+          tp: 1
+          max-num-seqs: 2
+          max-model-len: 262144
+          kv-cache-dtype: i8
+          num-speculative-tokens: auto
+          draft-window: adaptive
+          prefix-cache-mib: 2048
+          checkpoint-slots: 32
+          placement: auto
+          ngram-placement: disk

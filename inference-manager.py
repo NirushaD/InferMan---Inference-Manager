@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manage the local vLLM and Radiance Docker Compose services.
+"""Manage the local Radiance Docker Compose service.
 
 Engine options are data-driven: every engine is described by one EngineSpec in
 ENGINE_SPECS below. To manage another Compose-based engine, add an EngineSpec
@@ -36,7 +36,11 @@ FORM_TOKEN = secrets.token_urlsafe(32)
 # Host directory that compose.yaml mounts read-only at /models inside the
 # containers. Used for context-limit checks on local model paths. Override with
 # the INFERENCE_MODELS_DIR environment variable when models live elsewhere.
-MODELS_DIR = Path(os.environ.get("INFERENCE_MODELS_DIR") or "/run/media/nirusha/New Volume/Models")
+MODELS_DIR = Path(os.environ.get("INFERENCE_MODELS_DIR") or next(
+    (candidate for candidate in ("/home/nirusha/nvme-models",          # symlink to wherever udisks mounted the volume
+                                 "/run/media/nirusha/New Volume/Models")
+     if Path(candidate).is_dir()),
+    "/run/media/nirusha/New Volume/Models"))
 
 MODEL_ID = re.compile(r"[A-Za-z0-9_/][A-Za-z0-9_./-]{0,255}")
 METADATA_LIMIT = 4 * 1024 * 1024
@@ -68,24 +72,6 @@ class EngineSpec:
 
 
 ENGINE_SPECS: dict[str, EngineSpec] = {
-    "vllm": EngineSpec(
-        key="vllm",
-        name="vLLM",
-        prefix="VLLM",
-        context_field="MAX_MODEL_LEN",
-        fields=(
-            FieldSpec("MODEL", "Model", kind="model", pattern=MODEL_ID.pattern, maxlength=256),
-            FieldSpec("MAX_MODEL_LEN", "Context length", kind="int", default="32768", minimum=1),
-            FieldSpec("GPU_MEMORY_UTILIZATION", "GPU memory fraction", kind="fraction", default="0.5"),
-            FieldSpec("DTYPE", "Precision", kind="select", default="half",
-                      choices=(("auto", "Automatic"), ("half", "FP16"),
-                               ("bfloat16", "BF16"), ("float", "FP32"))),
-            FieldSpec("MAX_NUM_SEQS", "Max concurrent sequences", kind="int",
-                      default="256", minimum=1),
-            FieldSpec("TOOL_CALL_PARSER", "Tool call parser", pattern=r"[A-Za-z0-9_.-]+",
-                      default="hermes", required=False),
-        ),
-    ),
     "radiance": EngineSpec(
         key="radiance",
         name="Radiance",
@@ -150,11 +136,93 @@ def settings_from(source):
 SPLIT_GGUF = re.compile(r"^(?P<base>.+)-(?P<part>[0-9]{5})-of-(?P<count>[0-9]{5})\.gguf$", re.IGNORECASE)
 
 
+AUXILIARY = re.compile(
+    r"(mmproj|(^|[-_])mtp([-_.]|$)|engram|draft|drafter|lilicorr|trunk|per_layer|(^|[-_])ple([-_.]|$))",
+    re.IGNORECASE)
+ARCHIVE_DIRS = {"archive", "_archive", "old", "trash"}
+
+
+def radiance_container(path):
+    """True when the file is a Radiance container (RAD1/RAD2 magic), not a stray file."""
+    try:
+        with path.open("rb") as handle:
+            return handle.read(4) in (b"RAD1", b"RAD2")
+    except OSError:
+        return False
+
+
+def gguf_architecture(path):
+    """general.architecture from a GGUF header, or None. Bounded so a huge tokenizer cannot stall the page."""
+    try:
+        total = path.stat().st_size
+        with path.open("rb") as handle:
+            header = handle.read(24)
+            if len(header) != 24 or header[:4] != b"GGUF":
+                return None
+            if int.from_bytes(header[4:8], "little") not in (2, 3):
+                return None
+            pairs = int.from_bytes(header[16:24], "little")
+            if pairs > 200_000:
+                return None
+            offset = 24
+
+            def take(count):
+                nonlocal offset
+                if count < 0 or offset + count > total or offset + count > METADATA_LIMIT:
+                    raise ValueError
+                offset += count
+                data = handle.read(count)
+                if len(data) != count:
+                    raise ValueError
+                return data
+
+            def string():
+                return take(int.from_bytes(take(8), "little")).decode("utf-8", "replace")
+
+            for _ in range(pairs):
+                key = string()
+                kind = int.from_bytes(take(4), "little")
+                if kind == 8:
+                    value = string()
+                elif kind == 9:
+                    element = int.from_bytes(take(4), "little")
+                    count = int.from_bytes(take(8), "little")
+                    take(count * GGUF_FIXED.get(element, 0))
+                    value = None
+                else:
+                    take(GGUF_FIXED.get(kind, 0))
+                    value = None
+                if key == "general.architecture":
+                    return value
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def serveable_gguf(path):
+    """A GGUF an engine can actually load as a model: real header, model architecture, not a sidecar."""
+    if AUXILIARY.search(path.name):
+        return False
+    architecture = gguf_architecture(path)
+    return bool(architecture) and not architecture.startswith("strata")
+
+
+def hf_checkpoint(path):
+    """A directory an engine can load: config.json plus weight files, not a GGUF folder that merely carries one."""
+    try:
+        names = {entry.name.lower() for entry in path.iterdir()}
+    except OSError:
+        return False
+    return "config.json" in names and any(
+        name.endswith((".safetensors", ".bin")) for name in names)
+
+
 def local_models(engine):
     """Models available on the mounted volume as (container path, label) pairs.
 
-    vLLM serves Hugging Face directories (those containing config.json) and
-    standalone .gguf files; Radiance serves .rad archives. Projector fragments
+    Radiance serves .rad archives; the scanner also recognizes Hugging Face
+    directories (those containing config.json) and standalone .gguf files for
+    other engines. Projector fragments
     (mmproj*) are skipped: they are not loadable models on their own. Split
     GGUF files are listed once, through their first shard.
     """
@@ -176,22 +244,23 @@ def local_models(engine):
         except OSError:
             return
         for entry in entries:
-            if entry.name.startswith("."):
+            if entry.name.startswith(".") or entry.name.lower() in ARCHIVE_DIRS:
                 continue
             try:
                 if entry.is_dir():
-                    if not radiance and (entry / "config.json").is_file():
+                    if (not radiance and not AUXILIARY.search(entry.name)
+                            and hf_checkpoint(entry)):
                         add(entry)
                     scan(entry, depth + 1)
                 elif (not radiance and entry.suffix.lower() == ".gguf"
-                        and "mmproj" not in entry.name.lower()):
+                        and serveable_gguf(entry)):
                     split = SPLIT_GGUF.fullmatch(entry.name)
                     if split is None:
                         add(entry)
                     elif split["part"] == "00001":
                         add(entry, f"/models/{entry.relative_to(MODELS_DIR).as_posix()} "
                                    f"(split 1/{int(split['count'])})")
-                elif radiance and entry.suffix.lower() == ".rad":
+                elif radiance and entry.suffix.lower() == ".rad" and radiance_container(entry):
                     add(entry)
             except OSError:
                 continue
@@ -467,7 +536,7 @@ def restore_backup():
 
 
 def load_model_settings():
-    """Per-model memory: {"engine": {"model": {"VLLM_X": "value", ...}}}."""
+    """Per-model memory: {"engine": {"model": {"<PREFIX>_FIELD": "value", ...}}}."""
     try:
         data = json.loads(MODEL_SETTINGS_FILE.read_text())
     except (OSError, ValueError):
